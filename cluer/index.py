@@ -626,15 +626,9 @@ def query(data_path: Path, index_path: Path, input_path: str | None,
                         continue
                     words = set(parts)
                     lead_word = parts[0]
-                    if len(parts) == 1:
-                        phrases: tuple[bytes, ...] = (parts[0],)
-                    else:
-                        orders = [(parts[0], parts[1])]
-                        if not forward:
-                            orders.append((parts[1], parts[0]))
-                        phrases = tuple(first + joiner + second
-                                        for first, second in orders
-                                        for joiner in (b" ", b"-"))
+                    exact_words = [parts]
+                    if len(parts) == 2 and not forward:
+                        exact_words.append([parts[1], parts[0]])
                 elif input_path is None:
                     ordered_words = [word for word in
                                      raw_query.lower().replace(b"'", b"").split(b" ")
@@ -691,7 +685,7 @@ def query(data_path: Path, index_path: Path, input_path: str | None,
                     offset = int(clue_off[clue_id])
                     clue = data[offset + 1 : offset + 1 + data[offset]]
                     if exact:
-                        if clue.lower() not in phrases:
+                        if clean_words(clue) not in exact_words:
                             continue
                     elif adjacent:
                         clue_words = clean_words(clue)

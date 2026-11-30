@@ -30,9 +30,10 @@ matches "Don't stop", teal,lamp matches '"Blue Teal" lamp', and wood,wood
 does not match "Firewood wood".
 With -e, QUERY takes one or two words separated by one space, and FILE lines
 one or two words separated by a comma.
-The entire clue, ignoring case, must be the word, or the two words in either
-order joined by one space or hyphen, and nothing else. So -e "new york"
-matches "New York" and "York-New" but not "New York!" or "A New York".
+The clue's words, split as with -j, must be the word, or the two words in
+either order, and nothing else. So -e "new york" matches "New York",
+"York-New" and "New York!" but not "A New York", and -e "dont go" matches
+"Don't go".
 -e and -j cannot be combined.
 --forward requires words in input order. Without -j or -e, other clue words
 may appear between them. With -j or -e, only the input phrase order matches.

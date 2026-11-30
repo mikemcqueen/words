@@ -42,7 +42,7 @@ class CluerIndexTests(unittest.TestCase):
                 ["APPLE"],
                 [(clue, [0]) for clue in (
                     "New", "NEW", "New York", "York New", "New York!",
-                    "A New York", "New-York",
+                    "A New York", "New-York", "Don't go",
                 )],
             ))
             result = self.run_tool("build_index.py", "--data", data,
@@ -63,7 +63,12 @@ class CluerIndexTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual([json.loads(line)["clue"] for line in
                               result.stdout.splitlines()],
-                             ["New York", "York New", "New-York"])
+                             ["New York", "York New", "New York!", "New-York"])
+
+            result = exact("dont go")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual([json.loads(line)["clue"] for line in
+                              result.stdout.splitlines()], ["Don't go"])
 
             result = self.run_tool("query_index.py", "-j", "new york",
                                    "--data", data, "--index", index,
@@ -85,9 +90,9 @@ class CluerIndexTests(unittest.TestCase):
                                if line.startswith("{"))], [
                 ("new", "New"), ("new", "NEW"),
                 ("new,york", "New York"), ("new,york", "York New"),
-                ("new,york", "New-York"),
+                ("new,york", "New York!"), ("new,york", "New-York"),
                 ("york,new", "New York"), ("york,new", "York New"),
-                ("york,new", "New-York"),
+                ("york,new", "New York!"), ("york,new", "New-York"),
             ])
 
             result = exact("-f", terms, "-v")
