@@ -30,7 +30,7 @@ ADJACENT_QUERY = re.compile(
 ADJACENT_FILE_QUERY = re.compile(ADJACENT_PART + rb"," + ADJACENT_PART)
 EXACT_QUERY = re.compile(rb"[A-Za-z0-9]+(?: [A-Za-z0-9]+)?")
 EXACT_FILE_QUERY = re.compile(rb"[A-Za-z0-9]+(?:,[A-Za-z0-9]+)?")
-FORMAT_VERSION = 4
+FORMAT_VERSION = 5
 U32_MAX = np.iinfo(np.uint32).max
 ADJACENT_CHUNK = 65536
 # Bytes allowed in a lowercased -f -j query chunk: [a-z0-9], comma, newline.
@@ -42,12 +42,6 @@ ADJACENT_BYTES[np.frombuffer(b"abcdefghijklmnopqrstuvwxyz0123456789,\n",
 def clean_words(text: bytes) -> list[bytes]:
     """Apply make-index's ASCII word boundaries and apostrophe deletion."""
     return WORD.findall(text.replace(b"'", b"").lower())
-
-
-def adjacent_words(text: bytes) -> list[tuple[bytes, bytes]]:
-    """Return consecutive clean_words pairs, as make-index sees them."""
-    words = clean_words(text)
-    return list(zip(words, words[1:]))
 
 
 def adjacent_runs(query_line: bytes, separator: bytes, forward: bool
@@ -81,6 +75,75 @@ def run_bigram_keys(run: tuple[bytes, ...], word_ids: dict[bytes, int]
 
 def bigram_key(first: int, second: int) -> int:
     return first << 32 | second
+
+
+def pair_table(word_count: int, clue_word_counts: np.ndarray,
+               clue_len: np.ndarray, clue_distinct_ids: np.ndarray,
+               adjacent_keys: np.ndarray, adjacent_clues: np.ndarray
+               ) -> dict[str, np.ndarray]:
+    """Return the pair table arrays build() writes.
+
+    clue_word_counts holds each clue's clean_words count. clue_distinct_ids
+    holds each clue's distinct word ids, ascending, clue_len[c] of them for
+    clue c. adjacent_keys holds each clue's distinct unordered pairs of
+    differing consecutive words, as bigram_key(lower, higher), and
+    adjacent_clues the clue of each. A pair is every two distinct word ids
+    sharing a clue, keyed by its lower id through pair_start; its columns
+    are the clues holding both (together), the fewest words in one
+    (min_words), those with the two consecutive (adjacent), those of them
+    of at most three words (adjacent_short) and those that are the two
+    words and nothing else (exact).
+    """
+    starts = np.concatenate(([0], np.cumsum(clue_len, dtype=np.int64)))
+    keys_parts = []
+    words_parts = []
+    for n in range(2, int(clue_len.max(initial=0)) + 1):
+        clues = np.nonzero(clue_len == n)[0]
+        if len(clues) == 0:
+            continue
+        rows = clue_distinct_ids[starts[clues][:, None] + np.arange(n)[None, :]]
+        first, second = np.triu_indices(n, 1)
+        keys_parts.append((rows[:, first] << 32 | rows[:, second]).ravel())
+        words_parts.append(np.repeat(clue_word_counts[clues], len(first)))
+    keys = np.concatenate(keys_parts or [np.zeros(0, np.int64)])
+    words = np.concatenate(words_parts or [np.zeros(0, np.int64)])
+    order = np.lexsort((words, keys))
+    keys = keys[order]
+    words = words[order]
+    first = np.concatenate(([True], keys[1:] != keys[:-1]))
+    pairs = keys[first]
+    starts_at = np.nonzero(first)[0]
+    together = np.diff(np.concatenate((starts_at, [len(keys)])))
+    min_words = words[first]
+
+    slot = np.searchsorted(pairs, adjacent_keys)
+    if len(slot) and (slot.max() >= len(pairs)
+                      or (pairs[slot] != adjacent_keys).any()):
+        raise ValueError("an adjacent pair that shares no clue")
+    adjacent_lengths = clue_word_counts[adjacent_clues]
+    adjacent = np.bincount(slot, minlength=len(pairs))
+    adjacent_short = np.bincount(slot[adjacent_lengths <= 3],
+                                 minlength=len(pairs))
+    exact = np.bincount(slot[adjacent_lengths == 2], minlength=len(pairs))
+    for name, values, dtype in (("adjacent", adjacent, np.uint16),
+                                ("adjacent_short", adjacent_short, np.uint16),
+                                ("exact", exact, np.uint8),
+                                ("min_words", min_words, np.uint8)):
+        if values.max(initial=0) > np.iinfo(dtype).max:
+            raise ValueError(f"pair {name} count too large for {dtype.__name__}")
+
+    lower = pairs >> 32
+    pair_start = np.zeros(word_count + 1, dtype=np.uint32)
+    np.cumsum(np.bincount(lower, minlength=word_count), out=pair_start[1:])
+    return {
+        "pair_start": pair_start,
+        "pair_high": (pairs & U32_MAX).astype("<u4"),
+        "pair_together": together.astype("<u4"),
+        "pair_adjacent": adjacent.astype("<u2"),
+        "pair_adjacent_short": adjacent_short.astype("<u2"),
+        "pair_min_words": min_words.astype("u1"),
+        "pair_exact": exact.astype("u1"),
+    }
 
 
 def read_u32(data: mmap.mmap, offset: int) -> int:
@@ -183,6 +246,11 @@ def build(data_path: Path, index_path: Path, replace: bool = False) -> None:
 
             next_ref = 0
             bigram_keys = array("Q")
+            clue_word_counts = array("B")
+            clue_distinct = array("I")
+            clue_distinct_ids = array("I")
+            adjacent_keys = array("Q")
+            adjacent_clues = array("I")
             for clue_id, offset, clue, refs_offset, nrefs in scan(data):
                 clue_off[clue_id] = offset
                 ref_start[clue_id] = next_ref
@@ -191,15 +259,38 @@ def build(data_path: Path, index_path: Path, replace: bool = False) -> None:
                         data, dtype="<u4", count=nrefs, offset=refs_offset
                     )
                 next_ref += nrefs
-                for word in set(clean_words(clue)):
-                    word_id = word_ids[word]
+                words = clean_words(clue)
+                ids = [word_ids[word] for word in words]
+                distinct = sorted(set(ids))
+                for word_id in distinct:
                     pos = cursors[word_id]
                     postings[pos] = clue_id
                     cursors[word_id] = pos + 1
-                for first, second in adjacent_words(clue):
-                    bigram_keys.append(bigram_key(word_ids[first], word_ids[second]))
+                clue_word_counts.append(len(words))
+                clue_distinct.append(len(distinct))
+                clue_distinct_ids.extend(distinct)
+                adjacent = set()
+                for first, second in zip(ids, ids[1:]):
+                    bigram_keys.append(bigram_key(first, second))
+                    if first != second:
+                        adjacent.add(bigram_key(min(first, second),
+                                                max(first, second)))
+                adjacent_keys.extend(adjacent)
+                adjacent_clues.extend(repeat(clue_id, len(adjacent)))
             bigrams = np.unique(np.frombuffer(bigram_keys, dtype=np.uint64))
             np.save(staging / "bigrams.npy", bigrams)
+            clue_word_array = np.frombuffer(clue_word_counts, dtype=np.uint8)
+            np.save(staging / "clue_words.npy", clue_word_array)
+            table = pair_table(
+                len(tokens),
+                clue_word_array.astype(np.int64),
+                np.frombuffer(clue_distinct, dtype=np.uint32).astype(np.int64),
+                np.frombuffer(clue_distinct_ids,
+                              dtype=np.uint32).astype(np.int64),
+                np.frombuffer(adjacent_keys, dtype=np.uint64).astype(np.int64),
+                np.frombuffer(adjacent_clues, dtype=np.uint32).astype(np.int64))
+            for name, values in table.items():
+                np.save(staging / f"{name}.npy", values)
             ref_start[clue_count] = next_ref
             if not np.array_equal(cursors, starts[1:]):
                 raise ValueError("postings count changed during build")
@@ -221,6 +312,7 @@ def build(data_path: Path, index_path: Path, replace: bool = False) -> None:
                 "postings": posting_count,
                 "words": len(tokens),
                 "bigrams": len(bigrams),
+                "pairs": len(table["pair_high"]),
             }
             (staging / "metadata.json").write_text(json.dumps(metadata) + "\n")
             if index_path.exists():
